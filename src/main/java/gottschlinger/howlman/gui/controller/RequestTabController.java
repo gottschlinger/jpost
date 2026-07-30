@@ -605,15 +605,17 @@ public class RequestTabController {
         }
 
         SavedRequest resolved = interpolation.interpolate(req, vars);
-        if (resolved.getUrl() != null && resolved.getUrl().contains("{{")) {
-            Matcher m = VAR_TOKEN.matcher(resolved.getUrl());
-            StringBuilder unresolved = new StringBuilder();
-            while (m.find()) {
-                if (!unresolved.isEmpty()) unresolved.append(", ");
-                unresolved.append("{{").append(m.group(1)).append("}}");
-            }
-            showError("Unresolved variable(s) in URL: " + unresolved
-                    + "\nCheck that the active environment defines " + (unresolved.toString().contains(",") ? "these variables" : "this variable") + ".");
+        // FORM bodies are URL-encoded at build time, which would mangle {{variables}}
+        // (braces become %7B%7B) before interpolation can see them. Rebuild the body
+        // here from the raw rows: interpolate each field first, then encode.
+        if (req.getBodyType() == BodyType.FORM) {
+            resolved.setBody(buildInterpolatedFormBody(vars));
+        }
+        List<String> unresolved = findUnresolvedFields(resolved, vars);
+        if (!unresolved.isEmpty()) {
+            showError("Unresolved variable(s):\n  " + String.join("\n  ", unresolved)
+                    + "\n\nCheck that the active environment defines "
+                    + (unresolved.size() > 1 ? "these variables." : "this variable."));
             return;
         }
         sendButton.setDisable(true);
@@ -774,6 +776,63 @@ public class RequestTabController {
     // ─────────────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Unresolved {{variables}} remaining anywhere in the request, each labelled with the
+     * field it sits in. FORM bodies are scanned from the raw rows rather than the resolved
+     * body, because URL-encoding hides the braces as %7B%7B.
+     */
+    private List<String> findUnresolvedFields(SavedRequest resolved, Map<String, String> vars) {
+        List<String> out = new ArrayList<>();
+        addUnresolved("URL", resolved.getUrl(), out);
+
+        if (resolved.getHeaders() != null) {
+            resolved.getHeaders().forEach((k, v) -> addUnresolved("header \"" + k + "\"", v, out));
+        }
+
+        AuthConfig auth = resolved.getAuth();
+        if (auth != null) {
+            addUnresolved("auth token", auth.getToken(), out);
+            addUnresolved("auth username", auth.getUsername(), out);
+            addUnresolved("auth password", auth.getPassword(), out);
+        }
+
+        if (resolved.getBodyType() == BodyType.FORM) {
+            for (HeaderRow row : formRows) {
+                if (row.getKey().isBlank()) continue;
+                String key = interpolation.interpolate(row.getKey().trim(), vars);
+                String value = interpolation.interpolate(row.getValue().trim(), vars);
+                addUnresolved("form field \"" + key + "\"", key + "=" + value, out);
+            }
+        } else {
+            addUnresolved("body", resolved.getBody(), out);
+        }
+        return out;
+    }
+
+    private void addUnresolved(String label, String value, List<String> out) {
+        if (value == null) return;
+        Matcher m = VAR_TOKEN.matcher(value);
+        while (m.find()) {
+            String entry = "{{" + m.group(1) + "}} in " + label;
+            if (!out.contains(entry)) out.add(entry);
+        }
+    }
+
+    /** URL-encoded form body built from the raw rows, interpolating each field before encoding. */
+    private String buildInterpolatedFormBody(Map<String, String> vars) {
+        StringBuilder sb = new StringBuilder();
+        for (HeaderRow row : formRows) {
+            if (row.getKey().isBlank()) continue;
+            if (!sb.isEmpty()) sb.append("&");
+            String key = interpolation.interpolate(row.getKey().trim(), vars);
+            String value = interpolation.interpolate(row.getValue().trim(), vars);
+            sb.append(URLEncoder.encode(key, StandardCharsets.UTF_8));
+            sb.append('=');
+            sb.append(URLEncoder.encode(value, StandardCharsets.UTF_8));
+        }
+        return sb.isEmpty() ? null : sb.toString();
+    }
 
     private Map<String, String> buildPreVarsMap() {
         Map<String, String> map = new LinkedHashMap<>();
